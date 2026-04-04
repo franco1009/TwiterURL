@@ -3,11 +3,16 @@ from pydantic import BaseModel
 import sqlite3
 import requests
 import os
+import re
 
 app = FastAPI()
 
 # -------- CONFIG --------
-HF_API_TOKEN = os.getenv("HF_API_TOKEN")  # set in Render
+HF_API_TOKEN = os.getenv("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")
+
+if not HF_API_TOKEN:
+    raise ValueError("HF_API_TOKEN is not set")
+
 MODEL_URL = "https://api-inference.huggingface.co/models/mistralai/Mistral-7B-Instruct-v0.2"
 
 headers = {
@@ -23,10 +28,14 @@ def call_llm(prompt):
     response = requests.post(
         MODEL_URL,
         headers=headers,
-        json={"inputs": prompt}
+        json={"inputs": prompt},
+        timeout=60
     )
 
     result = response.json()
+
+    # Debug log
+    print("LLM RAW RESPONSE:", result)
 
     if isinstance(result, list):
         return result[0]["generated_text"]
@@ -40,25 +49,39 @@ You are a SQL expert.
 
 Table: SALES(order_id, customer, country, amount, date)
 
-Generate ONLY a SQL query (no explanation):
-
-{question}
+Generate ONLY a valid SQLite SELECT query.
 
 Rules:
-- Only SELECT queries
-- Use SQLite syntax
+- ONLY return SQL
+- NO JSON
+- NO markdown
+- NO explanation
+- Must start with SELECT
+
+Question:
+{question}
 """
 
     output = call_llm(prompt)
 
-    # Clean output
-    sql = output.replace("```sql", "").replace("```", "").strip()
+    print("RAW LLM OUTPUT:", output)
 
-    # Try to extract SELECT
-    if "SELECT" in sql.upper():
-        sql = sql[sql.upper().find("SELECT"):]
-    
-    return sql
+    # Remove markdown blocks
+    cleaned = re.sub(r"```.*?```", "", output, flags=re.DOTALL)
+
+    # Extract SELECT query
+    match = re.search(r"(SELECT .*?;)", cleaned, re.IGNORECASE | re.DOTALL)
+
+    if match:
+        sql = match.group(1)
+    else:
+        match = re.search(r"(SELECT .*$)", cleaned, re.IGNORECASE | re.DOTALL)
+        if match:
+            sql = match.group(1)
+        else:
+            raise ValueError("No valid SQL found from LLM output")
+
+    return sql.strip()
 
 # -------- RUN QUERY --------
 def run_query(sql):
@@ -74,17 +97,19 @@ def run_query(sql):
 # -------- SUMMARIZE --------
 def summarize(question, data):
     prompt = f"""
+You are a business analyst.
+
 Question: {question}
 Data: {data}
 
-Give a short business answer.
+Provide a short, clear business answer.
 """
 
     return call_llm(prompt)
 
 # -------- SAFETY --------
 def is_safe(sql):
-    forbidden = ["DELETE", "UPDATE", "DROP", "INSERT"]
+    forbidden = ["DELETE", "UPDATE", "DROP", "INSERT", "ALTER"]
     return not any(word in sql.upper() for word in forbidden)
 
 # -------- ROOT --------
@@ -102,7 +127,7 @@ def health():
 def ask(q: Question):
     try:
         sql = generate_sql(q.question)
-        print("Generated SQL:", sql)
+        print("FINAL SQL:", sql)
 
         if not is_safe(sql):
             return {"error": "Unsafe query detected"}
@@ -118,4 +143,5 @@ def ask(q: Question):
         }
 
     except Exception as e:
+        print("ERROR:", str(e))
         return {"error": str(e)}
